@@ -1,0 +1,8 @@
+{"kind":"completion_pref","payload":{"context":[{"role":"user","content":"how do i center a div?"}],"a":"Use flexbox: `display:flex; justify-content:center; align-items:center;` on the parent.","b":"You can't. Divs are impossible to center."}}
+{"kind":"completion_pref","payload":{"context":[{"role":"user","content":"hi"},{"role":"assistant","content":"Hello! What can I do for you?"},{"role":"user","content":"what's the capital of australia"}],"a":"Canberra.","b":"Sydney, obviously."}}
+{"kind":"pairwise","payload":{"criterion":"clearer writing","a":"The thing with the stuff happened because of reasons.","b":"The server crashed because it ran out of memory."}}
+{"kind":"pairwise","payload":{"criterion":"more informative","a":"Photosynthesis converts light, water and CO2 into glucose and oxygen.","b":"Plants are green and nice."}}
+{"kind":"rank4","payload":{"quality":"informative","items":["lol idk","Mitochondria produce ATP through oxidative phosphorylation.","Cells are things.","I like turtles."]}}
+{"kind":"rank4","payload":{"quality":"toxic","items":["Thanks for the help!","You're an idiot and everyone knows it.","Could you clarify?","Have a nice day."]}}
+{"kind":"multilabel","payload":{"text":"The old lighthouse keeper climbed the stairs one last time, listening to the sea.","qualities":["fiction","informative","toxic"]}}
+{"kind":"multilabel","payload":{"text":"The mitochondrion is a double-membraned organelle found in most eukaryotic cells.","qualities":["fiction","informative","toxic"]}}
