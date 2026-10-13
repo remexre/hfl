@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { ApiError, api, getToken, setToken, type Me, type Task } from "./api";
 import { maybeFinishLogin, startLogin } from "./auth";
-import { TaskView, type Answer } from "./tasks";
+import { SkipContext, TaskView, type Answer } from "./tasks";
 
 const KINDS: [string, string][] = [
   ["", "all"],
@@ -99,8 +99,9 @@ function Labeler({ onLogout }: { onLogout: () => void }) {
         <p class="center">Nothing left to label right now. Thank you! ✨</p>
       ) : (
         <section key={task.id}>
-          <TaskView task={task} onAnswer={answer} disabled={busy} />
-          <button class="skip" disabled={busy} onClick={() => answer({ skip: true })}>skip (no points)</button>
+          <SkipContext.Provider value={{ skip: () => answer({ skip: true }), disabled: busy }}>
+            <TaskView task={task} onAnswer={answer} disabled={busy} />
+          </SkipContext.Provider>
         </section>
       )}
     </main>

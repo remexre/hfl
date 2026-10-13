@@ -1,4 +1,6 @@
-import { useEffect, useState } from "preact/hooks";
+import { createContext } from "preact";
+import type { ComponentChildren } from "preact";
+import { useContext, useEffect, useState } from "preact/hooks";
 import type { Msg, Task } from "./api";
 
 export type Answer = Record<string, unknown>;
@@ -17,6 +19,19 @@ function useKeys(handler: (key: string) => void, deps: unknown[]) {
     window.addEventListener("keydown", f);
     return () => window.removeEventListener("keydown", f);
   }, deps);
+}
+
+/** Lets the heading of any task render the skip button without threading props through. */
+export const SkipContext = createContext<{ skip: () => void; disabled: boolean }>({ skip: () => {}, disabled: true });
+
+function Head({ children }: { children: ComponentChildren }) {
+  const { skip, disabled } = useContext(SkipContext);
+  return (
+    <div class="head">
+      <h2>{children}</h2>
+      <button class="skip" disabled={disabled} onClick={skip}>skip (no points)</button>
+    </div>
+  );
 }
 
 const Text = ({ children }: { children: string }) => <div class="text">{children}</div>;
@@ -52,7 +67,7 @@ export function CompletionPref({ task, onAnswer, disabled }: Props<"completion_p
   }, [task.id, disabled]);
   return (
     <>
-      <h2>Which reply is better?</h2>
+      <Head>Which reply is better?</Head>
       <Chat msgs={context} />
       <div class="choices two">
         <Choice label="A" hint="1" disabled={disabled} onPick={() => onAnswer({ choice: "a" })}>{a}</Choice>
@@ -71,7 +86,7 @@ export function Pairwise({ task, onAnswer, disabled }: Props<"pairwise">) {
   }, [task.id, disabled]);
   return (
     <>
-      <h2>Which passage is {criterion ? <em>{criterion}</em> : "better"}?</h2>
+      <Head>Which passage is {criterion ? <em>{criterion}</em> : "better"}?</Head>
       <div class="choices two">
         <Choice label="A" hint="1" disabled={disabled} onPick={() => onAnswer({ choice: "a" })}>{a}</Choice>
         <Choice label="B" hint="2" disabled={disabled} onPick={() => onAnswer({ choice: "b" })}>{b}</Choice>
@@ -89,7 +104,7 @@ export function Rank4({ task, onAnswer, disabled }: Props<"rank4">) {
   }, [task.id, disabled]);
   return (
     <>
-      <h2>Which is the most <em>{quality}</em>?</h2>
+      <Head>Which is the most <em>{quality}</em>?</Head>
       <div class="choices four">
         {items.map((t, i) => (
           <Choice label={String(i + 1)} hint={String(i + 1)} disabled={disabled} onPick={() => onAnswer({ choice: i })}>
@@ -107,19 +122,24 @@ export function Multilabel({ task, onAnswer, disabled }: Props<"multilabel">) {
   useEffect(() => setVals({}), [task.id]);
   const done = qualities.every((q) => q in vals);
   const submit = (v: Record<string, boolean>) => onAnswer({ answers: v });
-  // 1 / 2 (yes / no) answer the first unanswered quality; the last answer submits.
+  // 1 / 2 (yes / no) answer the first unanswered quality, 3 undoes the most
+  // recent answer, and 4 submits once everything is answered.
   const active = qualities.find((q) => !(q in vals));
+  const last = qualities.findLast((q) => q in vals);
+  const back = () => {
+    if (last === undefined) return;
+    const { [last]: _, ...rest } = vals;
+    setVals(rest);
+  };
   useKeys((k) => {
-    if (disabled || (k !== "1" && k !== "2")) return;
-    const q = active;
-    if (!q) return;
-    const next = { ...vals, [q]: k === "1" };
-    setVals(next);
-    if (qualities.every((x) => x in next)) submit(next);
+    if (disabled) return;
+    if ((k === "1" || k === "2") && active !== undefined) setVals({ ...vals, [active]: k === "1" });
+    else if (k === "3") back();
+    else if (k === "4" && done) submit(vals);
   }, [task.id, disabled, vals]);
   return (
     <>
-      <h2>Does this passage have each quality?</h2>
+      <Head>Does this passage have each quality?</Head>
       <div class="passage"><Text>{text}</Text></div>
       <div class="qualities">
         {qualities.map((q) => (
@@ -127,18 +147,23 @@ export function Multilabel({ task, onAnswer, disabled }: Props<"multilabel">) {
             <span>{q}</span>
             <div class="yn">
               <button class={vals[q] === true ? "on yes" : ""} onClick={() => setVals({ ...vals, [q]: true })}>
-                yes{q === active && <span class="key">1</span>}
+                yes<span class={q === active ? "key" : "key off"}>1</span>
               </button>
               <button class={vals[q] === false ? "on no" : ""} onClick={() => setVals({ ...vals, [q]: false })}>
-                no{q === active && <span class="key">2</span>}
+                no<span class={q === active ? "key" : "key off"}>2</span>
               </button>
             </div>
           </div>
         ))}
       </div>
-      <button class="primary" disabled={!done || disabled} onClick={() => submit(vals)}>
-        Submit
-      </button>
+      <div class="actions">
+        <button class="secondary" disabled={last === undefined || disabled} onClick={back}>
+          Back<span class="key">3</span>
+        </button>
+        <button class="primary" disabled={!done || disabled} onClick={() => submit(vals)}>
+          Submit<span class="key">4</span>
+        </button>
+      </div>
     </>
   );
 }
