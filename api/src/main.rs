@@ -1,4 +1,5 @@
 mod db;
+mod stats;
 mod tasks;
 
 use std::{
@@ -29,6 +30,9 @@ struct Cli {
     /// SQLite database path.
     #[arg(long, env = "HFL_DB", default_value = "hfl.db", global = true)]
     db: String,
+    /// Labels answered faster than this (ms) are flagged as suspect in `export` and `stats`.
+    #[arg(long, default_value_t = 1000, global = true)]
+    fast_ms: i64,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -51,10 +55,13 @@ enum Cmd {
         #[arg(long, env = "HFL_WEB_DIR")]
         web_dir: Option<String>,
     },
-    /// Import tasks from JSONL: {"kind", "payload", "target_labels"?}
+    /// Import tasks from JSONL:
+    /// {"kind", "payload", "target_labels"?, "doc_id"?, "source"?, "model"?, "gold"?, "meta"?}
     Import { file: String },
     /// Export labels as JSONL to stdout.
     Export,
+    /// Print inter-annotator agreement, per-annotator quality, and gold accuracy.
+    Stats,
 }
 
 struct Oidc {
@@ -282,7 +289,11 @@ async fn next_task(State(app): S, u: User, Query(q): Query<NextQuery>) -> R<Valu
         .optional()?;
     Ok(Json(match row {
         Some((id, kind, payload)) => {
-            json!({ "task": { "id": id, "kind": kind, "payload": serde_json::from_str::<Value>(&payload)? } })
+            let mut payload = serde_json::from_str::<Value>(&payload)?;
+            if let Some(p) = tasks::perm(&kind, id, u.id) {
+                tasks::apply_perm(&kind, &mut payload, &p);
+            }
+            json!({ "task": { "id": id, "kind": kind, "payload": payload } })
         }
         None => json!({ "task": null }),
     }))
@@ -305,10 +316,22 @@ async fn submit_label(State(app): S, u: User, Json(req): Json<LabelReq>) -> R<Va
         .optional()?
         .ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, "no such task".into()))?;
     let payload: Value = serde_json::from_str(&payload)?;
+    // The labeler answered in the shuffled order they were shown; store the original order.
     let real = tasks::validate_answer(&kind, &payload, &req.answer).map_err(bad)?;
+    let perm = tasks::perm(&kind, req.task_id, u.id).filter(|_| real);
+    let answer = match &perm {
+        Some(p) => tasks::unmap_answer(&kind, &req.answer, p),
+        None => req.answer.clone(),
+    };
     let n = tx.execute(
-        "INSERT OR IGNORE INTO labels (task_id, user_id, answer, latency_ms) VALUES (?, ?, ?, ?)",
-        params![req.task_id, u.id, req.answer.to_string(), req.latency_ms],
+        "INSERT OR IGNORE INTO labels (task_id, user_id, answer, latency_ms, perm) VALUES (?, ?, ?, ?, ?)",
+        params![
+            req.task_id,
+            u.id,
+            answer.to_string(),
+            req.latency_ms,
+            perm.map(|p| serde_json::to_string(&p).unwrap())
+        ],
     )?;
     if n == 0 {
         return Err(ApiErr(StatusCode::CONFLICT, "already answered".into()));
@@ -339,9 +362,23 @@ fn import(path: &str, db: &str) -> Result<()> {
         tasks::validate_payload(kind, &v["payload"])
             .map_err(|e| anyhow::anyhow!("line {}: {e}", i + 1))?;
         let target = v["target_labels"].as_i64().unwrap_or(3);
+        let gold = match &v["gold"] {
+            Value::Null => None,
+            g => {
+                if !tasks::validate_answer(kind, &v["payload"], g)
+                    .map_err(|e| anyhow::anyhow!("line {}: gold: {e}", i + 1))?
+                {
+                    anyhow::bail!("line {}: gold can't be a skip", i + 1);
+                }
+                Some(g.to_string())
+            }
+        };
+        let text = |k: &str| v[k].as_str().map(str::to_owned);
+        let meta = (!v["meta"].is_null()).then(|| v["meta"].to_string());
         tx.execute(
-            "INSERT INTO tasks (kind, payload, target_labels) VALUES (?, ?, ?)",
-            params![kind, v["payload"].to_string(), target],
+            "INSERT INTO tasks (kind, payload, target_labels, doc_id, source, model, gold, meta)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![kind, v["payload"].to_string(), target, text("doc_id"), text("source"), text("model"), gold, meta],
         )?;
         n += 1;
     }
@@ -350,27 +387,42 @@ fn import(path: &str, db: &str) -> Result<()> {
     Ok(())
 }
 
-fn export(db: &str) -> Result<()> {
+fn export(db: &str, fast_ms: i64) -> Result<()> {
     let c = db::open(db)?;
     let mut st = c.prepare(
-        "SELECT l.id, l.task_id, t.kind, t.payload, u.sub, l.answer, l.latency_ms, l.created
+        "SELECT l.id, l.task_id, t.kind, t.payload, u.sub, l.answer, l.latency_ms, l.created,
+                l.perm, t.doc_id, t.source, t.model, t.gold, t.meta
          FROM labels l JOIN tasks t ON t.id = l.task_id JOIN users u ON u.id = l.user_id
          ORDER BY l.id",
     )?;
+    let json_col = |s: Option<String>| -> Result<Value> {
+        Ok(match s {
+            Some(s) => serde_json::from_str(&s)?,
+            None => Value::Null,
+        })
+    };
     let mut out = std::io::stdout().lock();
     let mut rows = st.query([])?;
     while let Some(r) = rows.next()? {
-        let payload: String = r.get(3)?;
-        let answer: String = r.get(5)?;
+        let latency: Option<i64> = r.get(6)?;
         let line = json!({
             "label_id": r.get::<_, i64>(0)?,
             "task_id": r.get::<_, i64>(1)?,
             "kind": r.get::<_, String>(2)?,
-            "payload": serde_json::from_str::<Value>(&payload)?,
+            "payload": json_col(r.get(3)?)?,
             "annotator": r.get::<_, String>(4)?,
-            "answer": serde_json::from_str::<Value>(&answer)?,
-            "latency_ms": r.get::<_, Option<i64>>(6)?,
+            // In the payload's original option order (see `shown_order`).
+            "answer": json_col(r.get(5)?)?,
+            "latency_ms": latency,
+            "suspect_fast": latency.is_some_and(|l| l < fast_ms),
             "created": r.get::<_, i64>(7)?,
+            // shown_order[i] = original index of the option shown at position i.
+            "shown_order": json_col(r.get(8)?)?,
+            "doc_id": r.get::<_, Option<String>>(9)?,
+            "source": r.get::<_, Option<String>>(10)?,
+            "model": r.get::<_, Option<String>>(11)?,
+            "gold": json_col(r.get(12)?)?,
+            "meta": json_col(r.get(13)?)?,
         });
         writeln!(out, "{line}")?;
     }
@@ -382,7 +434,8 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Import { file } => import(&file, &cli.db),
-        Cmd::Export => export(&cli.db),
+        Cmd::Export => export(&cli.db, cli.fast_ms),
+        Cmd::Stats => stats::run(&cli.db, cli.fast_ms),
         Cmd::Serve { bind, issuer, client_id, client_secret, web_dir } => {
             let http = reqwest::Client::new();
             let issuer = issuer.trim_end_matches('/').to_string();

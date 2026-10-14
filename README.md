@@ -4,7 +4,13 @@ Rust (axum + sqlite) API and a Preact SPA. Works on desktop and mobile, and is b
 
 ## Task kinds (JSONL import)
 
-One JSON object per line: `{"kind", "payload", "target_labels"?}` (`target_labels` defaults to 3). See `sample/tasks.jsonl`.
+One JSON object per line (see `sample/tasks.jsonl`):
+
+    {"kind", "payload", "target_labels"?, "doc_id"?, "source"?, "model"?, "gold"?, "meta"?}
+
+- `target_labels` defaults to 3.
+- `doc_id`, `source`, `model` and `meta` (any JSON) are stored for joining labels back to your corpus. They are never sent to labelers, so e.g. the model name can't bias them.
+- `gold` is an optional known-correct answer in the same shape as an answer (original option order). It is validated on import and used by `stats` to score each annotator. Gold tasks are shown like any other task.
 
 | kind              | payload                                    | answer                         |
 |-------------------|--------------------------------------------|--------------------------------|
@@ -12,6 +18,8 @@ One JSON object per line: `{"kind", "payload", "target_labels"?}` (`target_label
 | `pairwise`        | `{criterion?, a, b}`                       | `{choice:"a"\|"b"}`            |
 | `rank4`           | `{quality, items:[4 strings]}`             | `{choice:0..3}`                |
 | `multilabel`      | `{text, qualities:[...]}`                  | `{answers:{quality:bool}}`     |
+
+Option order is shuffled per (task, user) to avoid position bias: the A/B sides of `completion_pref` and `pairwise`, and the four items of `rank4`. Stored answers are always in the **original** order, and each label records `shown_order` (`shown_order[i]` = original index of the option shown at position `i`). Labels made before this existed have `shown_order: null` and were shown unshuffled.
 
 Any task can be skipped with `{skip:true}`, which earns no points and doesn't count toward `target_labels`.
 
@@ -21,7 +29,10 @@ Any task can be skipped with `{skip:true}`, which earns no points and doesn't co
     cd api
     cargo run -- import ../sample/tasks.jsonl
     cargo run -- serve --issuer https://id.example.com --client-id XXX --web-dir ../web/dist
-    cargo run -- export > labels.jsonl
+    cargo run -- export > labels.jsonl   # one line per label, with task metadata and shown_order
+    cargo run -- stats                   # agreement, alpha, per-annotator latency and gold accuracy
+
+`--fast-ms` (default 1000) sets the threshold below which a label is flagged `suspect_fast` in `export` and counted as fast in `stats`. It is a flat cutoff, not scaled to passage length.
 
 Settings can also come from `HFL_DB`, `HFL_BIND`, `HFL_ISSUER`, `HFL_CLIENT_ID`, `HFL_CLIENT_SECRET` and `HFL_WEB_DIR`.
 
