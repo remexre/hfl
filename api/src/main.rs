@@ -24,6 +24,8 @@ use sha2::{Digest, Sha256};
 use tower_http::{cors::CorsLayer, services::ServeDir};
 
 const SESSION_SECS: i64 = 60 * 60 * 24 * 30;
+/// Looks the SPA knows how to draw. `auto` follows the system's light/dark setting.
+const THEMES: &[&str] = &["auto", "reading-light", "reading-dark", "station"];
 
 #[derive(Parser)]
 struct Cli {
@@ -44,20 +46,34 @@ enum Cmd {
         #[arg(long, env = "HFL_BIND", default_value = "127.0.0.1:8080")]
         bind: String,
         /// OIDC issuer URL (your Pocket ID instance).
-        #[arg(long, env = "HFL_ISSUER")]
-        issuer: String,
+        #[arg(long, env = "HFL_ISSUER", required_unless_present = "user_header", requires = "client_id")]
+        issuer: Option<String>,
         #[arg(long, env = "HFL_CLIENT_ID")]
-        client_id: String,
+        client_id: Option<String>,
         /// Only needed if the Pocket ID client is not marked public.
         #[arg(long, env = "HFL_CLIENT_SECRET")]
         client_secret: Option<String>,
+        /// Only let members of this Pocket ID group log in (checked against the `groups` claim).
+        #[arg(long, env = "HFL_REQUIRE_GROUP", requires = "issuer")]
+        require_group: Option<String>,
+        /// Instead of OIDC, trust this request header as the user's login. Only for use behind a
+        /// proxy that sets it and strips it from incoming requests, like `tailscale serve` with
+        /// `Tailscale-User-Login`; listen on localhost only.
+        #[arg(long, env = "HFL_USER_HEADER", conflicts_with = "issuer")]
+        user_header: Option<String>,
+        /// Display name header to go with --user-header, e.g. `Tailscale-User-Name`.
+        #[arg(long, env = "HFL_NAME_HEADER", requires = "user_header")]
+        name_header: Option<String>,
         /// Directory of built SPA files to serve.
         #[arg(long, env = "HFL_WEB_DIR")]
         web_dir: Option<String>,
     },
     /// Import tasks from JSONL:
     /// {"kind", "payload", "target_labels"?, "doc_id"?, "source"?, "model"?, "gold"?, "meta"?}
-    Import { file: String },
+    Import {
+        /// `-` for stdin.
+        file: String,
+    },
     /// Export labels as JSONL to stdout.
     Export,
     /// Print inter-annotator agreement, per-annotator quality, and gold accuracy.
@@ -68,14 +84,20 @@ struct Oidc {
     issuer: String,
     client_id: String,
     client_secret: Option<String>,
+    require_group: Option<String>,
     auth_endpoint: String,
     token_endpoint: String,
     userinfo_endpoint: String,
 }
 
+enum Auth {
+    Oidc(Oidc),
+    Header { user: String, name: Option<String> },
+}
+
 struct App {
     db: Mutex<Connection>,
-    oidc: Oidc,
+    auth: Auth,
     http: reqwest::Client,
 }
 type S = State<Arc<App>>;
@@ -120,6 +142,14 @@ impl FromRequestParts<Arc<App>> for User {
     type Rejection = ApiErr;
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, ApiErr> {
         let unauth = || ApiErr(StatusCode::UNAUTHORIZED, "unauthorized".into());
+        if let Auth::Header { user, name } = &app.auth {
+            let header = |h: &str| parts.headers.get(h).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty());
+            let login = header(user).ok_or_else(unauth)?;
+            let name = name.as_deref().and_then(header).map(decode_words);
+            let name = name.as_deref().unwrap_or(login);
+            let id = upsert_user(&app.db.lock().unwrap(), login, name)?;
+            return Ok(User { id, name: name.to_string() });
+        }
         let Some(tok) = parts
             .headers
             .get(header::AUTHORIZATION)
@@ -141,15 +171,72 @@ impl FromRequestParts<Arc<App>> for User {
     }
 }
 
+/// Decodes RFC 2047 `=?utf-8?q?...?=` words, which `tailscale serve` uses for non-ASCII names.
+fn decode_words(s: &str) -> String {
+    fn q_word(w: &str) -> Option<String> {
+        let rest = w.strip_prefix("=?")?.strip_suffix("?=")?;
+        let (charset, rest) = rest.split_once('?')?;
+        let (enc, text) = rest.split_once('?')?;
+        if !charset.eq_ignore_ascii_case("utf-8") || !enc.eq_ignore_ascii_case("q") {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut bytes = text.bytes();
+        while let Some(b) = bytes.next() {
+            out.push(match b {
+                b'_' => b' ',
+                b'=' => u8::from_str_radix(std::str::from_utf8(&[bytes.next()?, bytes.next()?]).ok()?, 16).ok()?,
+                b => b,
+            });
+        }
+        String::from_utf8(out).ok()
+    }
+    // Whitespace between two encoded words is dropped (RFC 2047 section 6.2).
+    let mut out = String::new();
+    let mut prev_encoded = false;
+    for w in s.split(' ') {
+        match q_word(w) {
+            Some(d) => {
+                if !prev_encoded && !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&d);
+                prev_encoded = true;
+            }
+            None => {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(w);
+                prev_encoded = false;
+            }
+        }
+    }
+    out
+}
+
+fn upsert_user(db: &Connection, sub: &str, name: &str) -> Result<i64> {
+    db.execute(
+        "INSERT INTO users (sub, name) VALUES (?, ?)
+         ON CONFLICT(sub) DO UPDATE SET name = excluded.name WHERE name IS NOT excluded.name",
+        params![sub, name],
+    )?;
+    Ok(db.query_row("SELECT id FROM users WHERE sub = ?", params![sub], |r| r.get(0))?)
+}
+
 // ---------- handlers ----------
 
 async fn config(State(app): S) -> Json<Value> {
-    Json(json!({
-        "issuer": app.oidc.issuer,
-        "client_id": app.oidc.client_id,
-        "authorization_endpoint": app.oidc.auth_endpoint,
-        "scope": "openid profile",
-    }))
+    Json(match &app.auth {
+        Auth::Oidc(o) => json!({
+            "auth": "oidc",
+            "issuer": o.issuer,
+            "client_id": o.client_id,
+            "authorization_endpoint": o.auth_endpoint,
+            "scope": if o.require_group.is_some() { "openid profile groups" } else { "openid profile" },
+        }),
+        Auth::Header { .. } => json!({ "auth": "header" }),
+    })
 }
 
 #[derive(Deserialize)]
@@ -160,7 +247,9 @@ struct LoginReq {
 }
 
 async fn login(State(app): S, Json(req): Json<LoginReq>) -> R<Value> {
-    let o = &app.oidc;
+    let Auth::Oidc(o) = &app.auth else {
+        return Err(bad("not using OIDC"));
+    };
     let mut form = vec![
         ("grant_type", "authorization_code"),
         ("code", &req.code),
@@ -189,6 +278,13 @@ async fn login(State(app): S, Json(req): Json<LoginReq>) -> R<Value> {
         .json()
         .await?;
     let sub = info["sub"].as_str().context("no sub")?;
+    if let Some(group) = &o.require_group {
+        let groups = info["groups"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if !groups.iter().any(|g| g.as_str() == Some(group)) {
+            eprintln!("login refused for {sub}: not in {group} (groups: {})", info["groups"]);
+            return Err(ApiErr(StatusCode::FORBIDDEN, format!("you're not in the {group} group")));
+        }
+    }
     let name = info["preferred_username"]
         .as_str()
         .or(info["name"].as_str())
@@ -198,12 +294,7 @@ async fn login(State(app): S, Json(req): Json<LoginReq>) -> R<Value> {
     rand::rng().fill_bytes(&mut raw);
     let token = hex::encode(raw);
     let db = app.db.lock().unwrap();
-    db.execute(
-        "INSERT INTO users (sub, name) VALUES (?, ?)
-         ON CONFLICT(sub) DO UPDATE SET name = excluded.name",
-        params![sub, name],
-    )?;
-    let uid: i64 = db.query_row("SELECT id FROM users WHERE sub = ?", params![sub], |r| r.get(0))?;
+    let uid = upsert_user(&db, sub, name)?;
     db.execute("DELETE FROM sessions WHERE expires < ?", params![now()])?;
     db.execute(
         "INSERT INTO sessions (token_hash, user_id, expires) VALUES (?, ?, ?)",
@@ -228,8 +319,11 @@ async fn logout(State(app): S, parts: Parts) -> R<Value> {
 }
 
 fn me_json(db: &Connection, u: &User) -> Result<Value> {
+    let theme: Option<String> =
+        db.query_row("SELECT theme FROM users WHERE id = ?", params![u.id], |r| r.get(0))?;
     Ok(json!({
         "name": u.name,
+        "theme": theme.unwrap_or_else(|| "auto".into()),
         "balance": db::balance(db, u.id)?,
         "earned_total": db::earned_total(db, u.id)?,
         "streak": db::streak(db, u.id)?,
@@ -262,6 +356,20 @@ async fn spend(State(app): S, u: User, Json(req): Json<SpendReq>) -> R<Value> {
         params![u.id, -req.points, format!("spend: {}", req.reason)],
     )?;
     tx.commit()?;
+    Ok(Json(me_json(&db, &u)?))
+}
+
+#[derive(Deserialize)]
+struct SettingsReq {
+    theme: String,
+}
+
+async fn settings(State(app): S, u: User, Json(req): Json<SettingsReq>) -> R<Value> {
+    if !THEMES.contains(&req.theme.as_str()) {
+        return Err(bad(format!("theme must be one of {THEMES:?}")));
+    }
+    let db = app.db.lock().unwrap();
+    db.execute("UPDATE users SET theme = ? WHERE id = ?", params![req.theme, u.id])?;
     Ok(Json(me_json(&db, &u)?))
 }
 
@@ -352,7 +460,11 @@ fn import(path: &str, db: &str) -> Result<()> {
     let mut c = db::open(db)?;
     let tx = c.transaction()?;
     let mut n = 0;
-    for (i, line) in std::io::BufReader::new(std::fs::File::open(path)?).lines().enumerate() {
+    let input: Box<dyn BufRead> = match path {
+        "-" => Box::new(std::io::stdin().lock()),
+        _ => Box::new(std::io::BufReader::new(std::fs::File::open(path)?)),
+    };
+    for (i, line) in input.lines().enumerate() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
@@ -429,6 +541,36 @@ fn export(db: &str, fast_ms: i64) -> Result<()> {
     Ok(())
 }
 
+async fn discover(
+    http: &reqwest::Client,
+    issuer: String,
+    client_id: String,
+    client_secret: Option<String>,
+    require_group: Option<String>,
+) -> Result<Oidc> {
+    let issuer = issuer.trim_end_matches('/').to_string();
+    let disco: Value = http
+        .get(format!("{issuer}/.well-known/openid-configuration"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await
+        .context("OIDC discovery")?;
+    let ep = |k: &str| -> Result<String> {
+        Ok(disco[k].as_str().with_context(|| format!("discovery missing {k}"))?.to_string())
+    };
+    Ok(Oidc {
+        auth_endpoint: ep("authorization_endpoint")?,
+        token_endpoint: ep("token_endpoint")?,
+        userinfo_endpoint: ep("userinfo_endpoint")?,
+        issuer,
+        client_id,
+        client_secret,
+        require_group,
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -436,34 +578,24 @@ async fn main() -> Result<()> {
         Cmd::Import { file } => import(&file, &cli.db),
         Cmd::Export => export(&cli.db, cli.fast_ms),
         Cmd::Stats => stats::run(&cli.db, cli.fast_ms),
-        Cmd::Serve { bind, issuer, client_id, client_secret, web_dir } => {
+        Cmd::Serve { bind, issuer, client_id, client_secret, require_group, user_header, name_header, web_dir } => {
             let http = reqwest::Client::new();
-            let issuer = issuer.trim_end_matches('/').to_string();
-            let disco: Value = http
-                .get(format!("{issuer}/.well-known/openid-configuration"))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await
-                .context("OIDC discovery")?;
-            let ep = |k: &str| -> Result<String> {
-                Ok(disco[k].as_str().with_context(|| format!("discovery missing {k}"))?.to_string())
+            let auth = match (user_header, issuer, client_id) {
+                (Some(user), _, _) => Auth::Header { user, name: name_header },
+                (None, Some(issuer), Some(client_id)) => {
+                    Auth::Oidc(discover(&http, issuer, client_id, client_secret, require_group).await?)
+                }
+                // clap requires one or the other
+                _ => unreachable!(),
             };
-            let oidc = Oidc {
-                auth_endpoint: ep("authorization_endpoint")?,
-                token_endpoint: ep("token_endpoint")?,
-                userinfo_endpoint: ep("userinfo_endpoint")?,
-                issuer,
-                client_id,
-                client_secret,
-            };
-            let app = Arc::new(App { db: Mutex::new(db::open(&cli.db)?), oidc, http });
+            let cors = matches!(auth, Auth::Oidc(_));
+            let app = Arc::new(App { db: Mutex::new(db::open(&cli.db)?), auth, http });
             let api = Router::new()
                 .route("/config", get(config))
                 .route("/auth/login", post(login))
                 .route("/auth/logout", post(logout))
                 .route("/me", get(me))
+                .route("/me/settings", post(settings))
                 .route("/me/spend", post(spend))
                 .route("/tasks/next", get(next_task))
                 .route("/labels", post(submit_label));
@@ -476,11 +608,30 @@ async fn main() -> Result<()> {
                 );
             }
             // Bearer tokens (no cookies), so permissive CORS is fine and lets the extension call us.
-            let router = router.layer(CorsLayer::permissive()).with_state(app);
+            // Header auth is ambient like a cookie, though: any page the user visits could make
+            // requests as them, so stay same-origin.
+            if cors {
+                router = router.layer(CorsLayer::permissive());
+            }
+            let router = router.with_state(app);
             let l = tokio::net::TcpListener::bind(&bind).await?;
             eprintln!("listening on {bind}");
             axum::serve(l, router).await?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_tailscale_names() {
+        assert_eq!(decode_words("Amy Ringo"), "Amy Ringo");
+        assert_eq!(decode_words("=?utf-8?q?Ren=C3=A9e_D?="), "Renée D");
+        // Go's mime.QEncoding splits long names into several words separated by spaces.
+        assert_eq!(decode_words("=?utf-8?q?Ren=C3=A9e?= =?utf-8?q?_D?="), "Renée D");
+        assert_eq!(decode_words("=?utf-8?q?bad=Z?="), "=?utf-8?q?bad=Z?=");
     }
 }

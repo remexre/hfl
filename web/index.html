@@ -4,9 +4,18 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f1f2ec" data-auto="#f1f2ec" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#121815" data-auto="#121815" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <title>label</title>
   </head>
   <body>
+    <!-- roughens the grading station's rubber stamps -->
+    <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+      <filter id="rough"><feTurbulence type="fractalNoise" baseFrequency=".9" numOctaves="2" seed="4" /><feDisplacementMap in="SourceGraphic" scale="3" /></filter>
+    </svg>
     <div id="app"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

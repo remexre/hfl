@@ -56,6 +56,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("tasks", "gold", "TEXT"),
     ("tasks", "meta", "TEXT"),
     ("labels", "perm", "TEXT"),
+    ("users", "theme", "TEXT"),
 ];
 
 fn migrate(c: &Connection) -> Result<()> {
@@ -74,6 +75,8 @@ fn migrate(c: &Connection) -> Result<()> {
 
 pub fn open(path: &str) -> Result<Connection> {
     let c = Connection::open(path)?;
+    // So `import` doesn't fail with SQLITE_BUSY while `serve` is running.
+    c.busy_timeout(std::time::Duration::from_secs(5))?;
     c.execute_batch(SCHEMA)?;
     migrate(&c)?;
     // Needs the doc_id column, which an older database only gets from migrate().

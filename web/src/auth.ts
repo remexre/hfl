@@ -18,6 +18,7 @@ export const redirectUri = () =>
 
 export async function startLogin(): Promise<boolean> {
   const cfg = await api.config();
+  if (cfg.auth !== "oidc") throw new Error("server doesn't use OIDC");
   const verifier = rand(48);
   const state = rand(16);
   const challenge = b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));

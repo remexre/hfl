@@ -8,12 +8,12 @@ export type Task =
   | { id: number; kind: "pairwise"; payload: { criterion?: string; a: string; b: string } }
   | { id: number; kind: "rank4"; payload: { quality: string; items: string[] } }
   | { id: number; kind: "multilabel"; payload: { text: string; qualities: string[] } };
-export type Me = { name: string; balance: number; earned_total: number; streak: number };
-export type Config = {
-  client_id: string;
-  authorization_endpoint: string;
-  scope: string;
-};
+export type Theme = "auto" | "reading-light" | "reading-dark" | "station";
+export type Me = { name: string; theme: Theme; balance: number; earned_total: number; streak: number };
+export type Config =
+  | { auth: "oidc"; client_id: string; authorization_endpoint: string; scope: string }
+  // a trusted proxy (tailscale serve) identifies the user; there's no login or logout
+  | { auth: "header" };
 
 export class ApiError extends Error {
   constructor(public status: number, msg: string) {
@@ -49,6 +49,7 @@ export const api = {
     call<{ token: string; name: string }>("POST", "/auth/login", { code, code_verifier, redirect_uri }),
   logout: () => call("POST", "/auth/logout"),
   me: () => call<Me>("GET", "/me"),
+  settings: (theme: Theme) => call<Me>("POST", "/me/settings", { theme }),
   next: (kind?: string) =>
     call<{ task: Task | null }>("GET", `/tasks/next${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`),
   label: (task_id: number, answer: unknown, latency_ms: number) =>

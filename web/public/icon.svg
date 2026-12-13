@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- full-bleed so it works as a maskable icon; the marks stay inside the central safe zone -->
+  <rect width="512" height="512" fill="#2c6a50"/>
+  <rect x="136" y="160" width="108" height="192" rx="20" fill="#fff"/>
+  <rect x="276" y="160" width="108" height="192" rx="20" fill="none" stroke="#fff" stroke-width="16" opacity=".6"/>
+  <path d="M160 260l28 28 40-56" fill="none" stroke="#2c6a50" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
